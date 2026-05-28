@@ -1,0 +1,14 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: todo-api
+  namespace: todo-app
+  labels:
+    app: todo-api
+spec:
+  # At least 2 pods must be available during voluntary disruptions
+  # (node drain, rolling updates, cluster upgrades)
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: todo-api

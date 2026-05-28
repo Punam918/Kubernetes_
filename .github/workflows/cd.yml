@@ -1,0 +1,209 @@
+name: CD — Deploy to Kubernetes
+
+on:
+  workflow_run:
+    workflows: ["CI — Build, Test, Push"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: Docker image tag to deploy
+        required: true
+        default: latest
+      environment:
+        description: Target environment
+        required: true
+        type: choice
+        options: [staging, production]
+        default: staging
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository_owner }}/todo-api
+  HELM_RELEASE: todo-api
+  NAMESPACE: todo-app
+
+jobs:
+  # ── Deploy to Staging ────────────────────────────────────────────────────────
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    if: |
+      (github.event.workflow_run.conclusion == 'success') ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'staging')
+    environment:
+      name: staging
+      url: https://staging-api.yourdomain.com
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --region us-east-1 --name todo-app-cluster-staging
+
+      - name: Set image tag
+        id: set-tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ github.event.inputs.image_tag }}" >> $GITHUB_OUTPUT
+          else
+            echo "tag=sha-${{ github.sha }}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: v3.14.4
+
+      - name: Deploy with Helm (Staging)
+        run: |
+          helm upgrade --install ${{ env.HELM_RELEASE }} ./helm/todo-api \
+            --namespace ${{ env.NAMESPACE }} \
+            --create-namespace \
+            --set image.tag=${{ steps.set-tag.outputs.tag }} \
+            --set env.APP_ENV=staging \
+            --set replicaCount=2 \
+            --set autoscaling.minReplicas=2 \
+            --set autoscaling.maxReplicas=5 \
+            --set secrets.SECRET_KEY=${{ secrets.STAGING_SECRET_KEY }} \
+            --set secrets.DATABASE_URL=${{ secrets.STAGING_DATABASE_URL }} \
+            --atomic \
+            --timeout 5m \
+            --wait
+
+      - name: Run smoke tests (Staging)
+        run: |
+          STAGING_URL="https://staging-api.yourdomain.com"
+          echo "Running smoke tests against $STAGING_URL"
+          curl -f "$STAGING_URL/healthz" || exit 1
+          curl -f "$STAGING_URL/readyz" || exit 1
+          curl -f -X POST "$STAGING_URL/api/v1/todos" \
+            -H "Content-Type: application/json" \
+            -d '{"title": "smoke-test"}' || exit 1
+          echo "Smoke tests passed!"
+
+  # ── Deploy to Production ─────────────────────────────────────────────────────
+  deploy-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: deploy-staging
+    if: |
+      github.ref == 'refs/heads/main' &&
+      (github.event.workflow_run.conclusion == 'success' ||
+       github.event_name == 'workflow_dispatch')
+    environment:
+      name: production
+      url: https://api.yourdomain.com
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --region us-east-1 --name todo-app-cluster
+
+      - name: Set image tag
+        id: set-tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ github.event.inputs.image_tag }}" >> $GITHUB_OUTPUT
+          else
+            echo "tag=sha-${{ github.sha }}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: v3.14.4
+
+      - name: Deploy with Helm (Production)
+        run: |
+          helm upgrade --install ${{ env.HELM_RELEASE }} ./helm/todo-api \
+            --namespace ${{ env.NAMESPACE }} \
+            --create-namespace \
+            --set image.tag=${{ steps.set-tag.outputs.tag }} \
+            --set env.APP_ENV=production \
+            --set secrets.SECRET_KEY=${{ secrets.PROD_SECRET_KEY }} \
+            --set secrets.DATABASE_URL=${{ secrets.PROD_DATABASE_URL }} \
+            --atomic \
+            --timeout 10m \
+            --wait
+
+      - name: Verify rollout
+        run: |
+          kubectl rollout status deployment/${{ env.HELM_RELEASE }} \
+            -n ${{ env.NAMESPACE }} --timeout=5m
+
+      - name: Production smoke tests
+        run: |
+          PROD_URL="https://api.yourdomain.com"
+          curl -f "$PROD_URL/healthz" || exit 1
+          curl -f "$PROD_URL/readyz" || exit 1
+          echo "Production smoke tests passed!"
+
+      - name: Notify deployment success
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "text": ":white_check_mark: Deployed `${{ steps.set-tag.outputs.tag }}` to *production* successfully!"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+  # ── Rollback ──────────────────────────────────────────────────────────────────
+  rollback:
+    name: Rollback on Failure
+    runs-on: ubuntu-latest
+    needs: deploy-production
+    if: failure()
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --region us-east-1 --name todo-app-cluster
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: v3.14.4
+
+      - name: Rollback Helm release
+        run: |
+          echo "Rolling back ${{ env.HELM_RELEASE }} to previous release..."
+          helm rollback ${{ env.HELM_RELEASE }} 0 \
+            --namespace ${{ env.NAMESPACE }} \
+            --wait --timeout 5m
+          echo "Rollback complete."
+
+      - name: Notify rollback
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "text": ":warning: Production deploy failed — automatically rolled back `${{ env.HELM_RELEASE }}`"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
